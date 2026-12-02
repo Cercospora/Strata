@@ -6730,7 +6730,13 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
+                            text = getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)
+                            # local patch: llama.cpp's reasoning_budget_message - the request's own sentence closes the
+                            # thinking in place of the default one (clients detect a spent budget by it)
+                            msg = (sampling or {}).get("reasoning_budget_message") if isinstance(sampling, dict) else None
+                            if isinstance(msg, str) and msg.strip() and REASONING_WRAP_UP_SENTENCE in text:
+                                text = text.replace(REASONING_WRAP_UP_SENTENCE, msg.strip(), 1)
+                            text = text + opener + (force or "")
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -7226,11 +7232,19 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         raise lost
 
 
+#: the sentence both REASONING_WRAP_UP variants (base, Inkling) close a spent thinking budget with; a request's
+#: reasoning_budget_message replaces it (local patch)
+REASONING_WRAP_UP_SENTENCE = "I have thought about this long enough; time to give my answer."
+
+
 def structured_chunks(chunks, validator):
     """Buffer structured streams so a client never receives unvalidated content.  A turn that calls a tool is not the
     final answer: from its first call on, what was held goes out as it is and the rest streams unchecked, as
-    /v1/responses does."""
+    /v1/responses does.  (Local patch: reasoning is not validated, so chunks that carry only the role and/or
+    reasoning_content stream as they come - a client watching the thinking sees it live; only content is held.)"""
     buffered = []
+    passed = set()                      # ids of the buffered chunks already sent (role / reasoning only)
+    reasoning_sent = False
     heartbeat = time.monotonic()
     try:
         for chunk in chunks:
@@ -7239,12 +7253,21 @@ def structured_chunks(chunks, validator):
                 continue
             progress = chunk is not None and "prompt_progress" in chunk
             if chunk is not None and not progress and (chunk.get("choices") or [{}])[0].get("delta", {}).get("tool_calls"):
-                yield from buffered
+                yield from (c for c in buffered if id(c) not in passed)
                 yield chunk
                 buffered = None
                 continue
             if chunk is not None and not progress:
                 buffered.append(chunk)      # a progress chunk carries no content: there is nothing in it to validate
+                ch0 = (chunk.get("choices") or [{}])[0]
+                delta = ch0.get("delta") or {}
+                if (len(chunk.get("choices") or []) == 1 and delta and set(delta) <= {"role", "reasoning_content"}
+                        and not ch0.get("finish_reason") and not ch0.get("logprobs") and not chunk.get("usage")):
+                    passed.add(id(chunk))
+                    reasoning_sent = reasoning_sent or bool(delta.get("reasoning_content"))
+                    heartbeat = time.monotonic()
+                    yield chunk
+                    continue
             if chunk is None or progress or time.monotonic() - heartbeat >= 1:
                 heartbeat = time.monotonic()
                 yield chunk if progress else None
@@ -7256,15 +7279,18 @@ def structured_chunks(chunks, validator):
         # logprobs: the entries spell what the model wrote, which this function replaces with the
         # canonical JSON.  `_structured_logprobs` gives back the form the tokens spell, or None.
         content, logprobs = _structured_logprobs(choice, content)
-        yield buffered[0]
+        if id(buffered[0]) not in passed:
+            yield buffered[0]
         delta = {"content": content}
-        if choice["message"].get("reasoning_content"):
+        if choice["message"].get("reasoning_content") and not reasoning_sent:
             delta["reasoning_content"] = choice["message"]["reasoning_content"]
         piece = {"index": 0, "delta": delta, "finish_reason": None}
         if logprobs:
             piece["logprobs"] = logprobs
         yield {**buffered[0], "choices": [piece]}
         end = buffered[-1]
+        if id(end) in passed:           # (sent already as reasoning: close with an empty delta, not a second copy)
+            end = {**end, "choices": [{**end["choices"][0], "delta": {}}]}
         if end["choices"][0].get("logprobs"):
             # those entries went out in the piece above (or were dropped with it): the closing
             # chunk must not carry a second copy
