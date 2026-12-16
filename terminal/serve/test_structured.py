@@ -88,8 +88,18 @@ class Structured(unittest.TestCase):
         self.assertIn("reasoning_content", raw)
         self.assertIn("data: [DONE]", raw)
 
+    def assert_stream_failed(self, raw):
+        """(local patch: streamed as written, as Maya) a failed check ends the stream with the error object, with the
+        answer's usage beside it, and never with a normal finish."""
+        events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        self.assertEqual(events[-1]["error"]["code"], "structured_output_failed", raw)
+        self.assertIn("completion_tokens", events[-1]["usage"])
+        self.assertFalse([e for e in events[:-1] if e["choices"][0].get("finish_reason")], raw)
+        self.assertTrue(raw.endswith("data: [DONE]\n\n"))
+        return events
+
     @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
-    def test_invalid_generation_is_an_error_and_never_streams_content(self):
+    def test_invalid_generation_is_an_error(self):
         for script in ("## Film Plan - Photobooth", '{"title":"Only a title"}',
                        json.dumps({**STORY, "extra": True}),
                        json.dumps({**STORY, "boxes": [{**STORY["boxes"][0], "duration_ms": "15000"}]})):
@@ -97,10 +107,52 @@ class Structured(unittest.TestCase):
                 code, reply = self.chat(script)
                 self.assertEqual(code, 502)
                 self.assertEqual(reply["error"]["code"], "structured_output_failed")
+                self.assertIn("completion_tokens", reply["usage"])
                 _, raw = self.chat(script, stream=True)
+                self.assert_stream_failed(raw)
+                with mock.patch.dict("os.environ", {"STRATA_JSON_STREAM": "0"}):   # held: nothing went out
+                    _, raw = self.chat(script, stream=True)
                 self.assertIn('"structured_output_failed"', raw)
                 self.assertNotIn('"delta"', raw)
-                self.assertIn("data: [DONE]", raw)
+
+    def test_a_streamed_answer_goes_out_as_it_is_written(self):
+        code, raw = self.chat("```json\n" + json.dumps(STORY) + "\n```\nHope this helps.", stream=True)
+        self.assertEqual(code, 200)
+        chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        pieces = [c["choices"][0]["delta"]["content"] for c in chunks if c["choices"][0]["delta"].get("content")]
+        self.assertGreater(len(pieces), 10)                       # (one per token, not one at the end)
+        self.assertEqual(json.loads("".join(pieces)), STORY)      # (the fence and the words after it left out)
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
+    def test_a_break_found_while_written_stops_the_model(self):
+        bad = json.dumps({**STORY, "boxes": [{**STORY["boxes"][0], "box": 7}]})   # (box: maximum 1)
+        long = bad[:-1] + ', "x": "' + "y" * 4000 + '"}'
+        _, raw = self.chat(long, stream=True)
+        events = self.assert_stream_failed(raw)
+        self.assertIn("while the answer was being written", events[-1]["error"]["message"])
+        self.assertIn("/boxes/0/box", events[-1]["error"]["message"])
+        self.assertLess(events[-1]["usage"]["completion_tokens"], 1000)          # (stopped, not 4000 more)
+        err = events[-1]["error"]
+        self.assertEqual((err["reason"], err["path"], err["finish_reason"]), ("schema", "/boxes/0/box", "check"))
+        self.assertTrue(long.startswith(events[-1]["raw"]) and len(events[-1]["raw"]) < len(long))
+        code, reply = self.chat(long)                                            # ... and held, the same
+        self.assertEqual(code, 502)
+        self.assertIn("while the answer was being written", reply["error"]["message"])
+        self.assertLess(reply["usage"]["completion_tokens"], 1000)
+
+    def test_a_cut_answer_says_what_it_spent(self):
+        _, raw = self.chat(max_tokens=20, stream=True)
+        events = self.assert_stream_failed(raw)
+        self.assertIn("finish_reason=length", events[-1]["error"]["message"])
+        self.assertEqual(events[-1]["usage"]["completion_tokens"], 20)
+        # the structured-output standard's v1 error (projects/llm-gateway/docs/structured-output, section 4)
+        err = events[-1]["error"]
+        self.assertEqual((err["reason"], err["finish_reason"], err["path"]), ("cut_off", "length", None))
+        self.assertEqual(events[-1]["raw"], json.dumps(STORY)[:20])
+        code, reply = self.chat(max_tokens=20)
+        self.assertEqual((code, reply["usage"]["completion_tokens"]), (502, 20))
+        self.assertEqual((reply["error"]["reason"], reply["raw"]), ("cut_off", json.dumps(STORY)[:20]))
 
     def test_object_mode_strict_json_and_truncation(self):
         fmt = {"type": "json_object"}
@@ -176,9 +228,7 @@ class Structured(unittest.TestCase):
             with self.subTest(stream_script=script):
                 code, raw = self.chat(script, response_format=fmt, stream=True)
                 self.assertEqual(code, 200)
-                self.assertIn('"structured_output_failed"', raw)
-                self.assertNotIn('"delta"', raw)
-                self.assertIn("data: [DONE]", raw)
+                self.assert_stream_failed(raw)      # (the end's check reads all the model wrote, as held)
         code, reply = self.chat('[' + json.dumps(STORY) + ']', response_format=FORMAT)
         self.assertEqual(code, 502)
         self.assertEqual(reply["error"]["code"], "structured_output_failed")

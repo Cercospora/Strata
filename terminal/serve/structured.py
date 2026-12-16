@@ -12,7 +12,223 @@ import threading
 
 
 class StructuredOutputError(RuntimeError):
-    pass
+    """`usage` (local patch): what the answer spent (OpenAI's usage object, as its last chunk would have carried it),
+    sent beside the error; None when unknown.  `raw`: the answer as the model wrote it (what had come when the check
+    stopped it)."""
+
+    def __init__(self, problem, usage=None, raw=None):
+        super().__init__(problem)
+        self.usage = usage
+        self.raw = raw
+
+
+def error_reason(message):
+    """(reason, path, finish_reason) of the structured-output standard v1 (projects/llm-gateway/docs/structured-output,
+    section 4) for one of this module's messages."""
+    if "incomplete (finish_reason=" in message:
+        finish = message.split("finish_reason=", 1)[1].split(")", 1)[0]
+        return "cut_off", None, finish
+    finish = "check" if "while the answer was being written" in message else "stop"
+    if "failed the JSON Schema at " in message:
+        path = message.split("failed the JSON Schema at ", 1)[1].split(":", 1)[0].strip()
+        return "schema", "" if path == "/" else path, finish
+    if "not a JSON object" in message or "could not validate" in message:
+        return "schema", "", finish
+    return "invalid_json", None, finish
+
+
+def structured_error_body(e):
+    """(local patch) The structured-output standard's v1 error for a failed JSON check: `reason`, `path`,
+    `finish_reason`, and beside the error the answer's usage (top level, where a chunk carries it) and its raw text."""
+    reason, path, finish = error_reason(str(e))
+    body = {"error": {"type": "structured_output_failed", "code": "structured_output_failed", "message": str(e),
+                      "reason": reason, "path": path, "finish_reason": finish}}
+    body["usage"] = getattr(e, "usage", None) or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    body["raw"] = getattr(e, "raw", None)
+    return body
+
+
+# ------------------------------------------------------------------------- (local patch) checked while written
+def json_prefix_closed(text):
+    """The JSON text written so far, cut after its last whole value and closed with the brackets still open, and the
+    set of paths (tuples of keys / indexes) of the containers that were still open there; None before any value (or
+    bracket) has come.  A value still being written (a string without its closing quote, a number that may go on) and
+    a key without its value are left out, so what is checked is only what can no longer change.  (Ported from Maya.)"""
+    stack = []          # [kind "{" / "[", state, current key or index, path of this container]
+    best = None
+    in_str = esc = False
+    key_start = lit = None
+
+    def cut(end):
+        return end, [tuple(e[3]) for e in stack], [e[0] for e in stack]
+
+    def value_done(end):
+        nonlocal best
+        if stack:
+            stack[-1][1] = "comma"
+        best = cut(end)
+
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+                if key_start is not None:
+                    try:
+                        stack[-1][2] = json.loads(text[key_start:i + 1])
+                    except ValueError:
+                        return best and _closed(text, best)
+                    stack[-1][1] = "colon"
+                    key_start = None
+                else:
+                    value_done(i + 1)
+            i += 1
+            continue
+        if lit is not None:
+            if ch in ",}] \t\r\n":
+                value_done(i)
+                lit = None
+            else:
+                i += 1
+                continue
+        if ch == '"':
+            in_str = True
+            if stack and stack[-1][0] == "{" and stack[-1][1] == "key":
+                key_start = i
+        elif ch in "{[":
+            path = (stack[-1][3] + [stack[-1][2]]) if stack else []
+            stack.append([ch, "key" if ch == "{" else "value", 0 if ch == "[" else None, path])
+            best = cut(i + 1)
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+            value_done(i + 1)
+        elif ch == ":":
+            if stack and stack[-1][1] == "colon":
+                stack[-1][1] = "value"
+        elif ch == ",":
+            if stack:
+                if stack[-1][0] == "[":
+                    stack[-1][2] += 1
+                    stack[-1][1] = "value"
+                else:
+                    stack[-1][1] = "key"
+        elif not ch.isspace():
+            lit = i
+        i += 1
+    return best and _closed(text, best)
+
+
+def _closed(text, best):
+    end, open_paths, kinds = best
+    return text[:end] + "".join("}" if k == "{" else "]" for k in reversed(kinds)), set(open_paths)
+
+
+class EarlyCheck:
+    """What is already wrong with the JSON written so far in a way no later text can fix (push: None, or the problem),
+    checked every EVERY characters.  An error on a whole value counts (a wrong type, a value outside its enum, a string
+    too long, a complete object that lacks a required field, ...); on a container still open only those that more
+    text cannot undo (its type, a property it may not have, too many items or properties, duplicate items).  A
+    required property missing from an object still open is left to the end's check.  Only a jsonschema validator
+    has anything to say this early: of() gives None for json_object and for json_schema without jsonschema."""
+    EVERY = 64
+    MESSAGE_MAX = 300                  # (jsonschema quotes the value: a long list would fill the error)
+    OPEN_FINAL = {"type", "additionalProperties", "unevaluatedProperties", "propertyNames", "maxItems",
+                  "maxProperties", "uniqueItems", "additionalItems", "unevaluatedItems"}
+
+    def __init__(self, validator):
+        self.validator = validator
+        self.text, self.size, self.checked = [], 0, 0
+
+    @classmethod
+    def of(cls, validator):
+        inner = getattr(validator, "inner", validator)          # (_Repairing wraps the schema's own validator)
+        return None if inner is None or isinstance(inner, _ObjectOnly) else cls(inner)
+
+    def push(self, text):
+        self.text.append(text)
+        self.size += len(text)
+        if self.size - self.checked < self.EVERY:
+            return None
+        self.checked = self.size
+        return self.problem_so_far()
+
+    def problem_so_far(self):
+        closed = json_prefix_closed("".join(self.text))
+        if not closed:
+            return None
+        doc, open_paths = closed
+        try:
+            value = json.loads(doc)
+        except ValueError:
+            return None
+        try:
+            for error in self.validator.iter_errors(value):
+                if tuple(error.absolute_path) not in open_paths or error.validator in self.OPEN_FINAL:
+                    path = "/" + "/".join(str(p) for p in error.absolute_path)
+                    message = error.message if len(error.message) <= self.MESSAGE_MAX else \
+                        error.message[:self.MESSAGE_MAX] + "..."
+                    return (f"model output failed the JSON Schema at {path}: {message} "
+                            "(found while the answer was being written; the model was stopped)")
+        except Exception:
+            return None
+        return None
+
+
+class JsonStream:
+    """A JSON answer streamed as it is written, cut as extract_json cuts a whole one: a code fence or a short lead-in
+    before the first { is left out, and so is whatever follows the object's last brace.  An answer with no { in its
+    first LEAD_MAX characters goes out as it is.  (Every format's root is an object, so a [ does not start it.)"""
+    LEAD_MAX = 400
+
+    def __init__(self):
+        self.state, self.lead, self.depth, self.in_str, self.esc = "lead", "", 0, False, False
+
+    def push(self, text):
+        if self.state == "raw":
+            return text
+        if self.state == "after":
+            return ""
+        if self.state == "lead":
+            self.lead += text
+            s = self.lead
+            i = s.find("{")
+            if i < 0:
+                if len(s) > self.LEAD_MAX:
+                    self.state, self.lead = "raw", ""
+                    return s
+                return ""
+            self.state, self.lead, text = "body", "", s[i:]
+        out = []
+        for ch in text:
+            out.append(ch)
+            if self.in_str:
+                if self.esc:
+                    self.esc = False
+                elif ch == "\\":
+                    self.esc = True
+                elif ch == '"':
+                    self.in_str = False
+            elif ch == '"':
+                self.in_str = True
+            elif ch in "{[":
+                self.depth += 1
+            elif ch in "}]":
+                self.depth -= 1
+                if self.depth <= 0:
+                    self.state = "after"
+                    break
+        return "".join(out)
+
+    def flush(self):
+        """What is still held at the end: a short answer that never opened an object goes out as it is."""
+        s, self.lead = (self.lead if self.state == "lead" else ""), ""
+        return s
 
 
 class _ObjectOnly:

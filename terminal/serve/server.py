@@ -370,6 +370,7 @@ from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
+from serve.structured import EarlyCheck, JsonStream, structured_error_body  # noqa: E402  (local patch)
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
@@ -5933,7 +5934,11 @@ class Service:
             "service": "strata", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
-                                  "constrained_decoding": False, "stream_buffered": True},
+                                  "constrained_decoding": False,
+                                  # (local patch, as Maya) streamed as written and checked as it goes, unless
+                                  # STRATA_JSON_STREAM=0; a request with logprobs or repair_latex_escapes is held
+                                  "stream_buffered": os.environ.get("STRATA_JSON_STREAM", "1") == "0",
+                                  "checked_while_written": True},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
@@ -7548,15 +7553,46 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
 REASONING_WRAP_UP_SENTENCE = "I have thought about this long enough; time to give my answer."
 
 
-def structured_chunks(chunks, validator):
+def _structured_failed(problem, chunks, cancel, usage=None, raw=None):
+    """(local patch) A JSON check that failed: the error, with the answer's usage.  Stopped while it was writing
+    (`usage` None), the engine is cancelled and the run drained to its last chunk, whose usage says what it spent
+    (its text dropped).  The usage is a courtesy: a failure to get it never hides the check's error."""
+    print("[strata] structured output failed: " + str(problem).encode("ascii", "backslashreplace").decode("ascii"),
+          flush=True)
+    if usage is None:
+        if cancel is not None:
+            cancel.set()
+        try:
+            for c in chunks:
+                if c is not None and c.get("usage") is not None:
+                    usage = c["usage"]
+        except Exception as e:
+            print(f"[strata] structured output failed: no usage ({e})", flush=True)
+    return StructuredOutputError(problem, usage, raw)
+
+
+def _content_of(chunk):
+    """A chunk's answer text, or None for a chunk without one."""
+    if chunk is None or "prompt_progress" in chunk:
+        return None
+    ch = chunk.get("choices") or []
+    return (ch[0].get("delta") or {}).get("content") if len(ch) == 1 else None
+
+
+def structured_chunks(chunks, validator, cancel=None):
     """Buffer structured streams so a client never receives unvalidated content.  A turn that calls a tool is not the
     final answer: from its first call on, what was held goes out as it is and the rest streams unchecked, as
     /v1/responses does.  (Local patch: reasoning is not validated, so chunks that carry only the role and/or
-    reasoning_content stream as they come - a client watching the thinking sees it live; only content is held.)"""
+    reasoning_content stream as they come - a client watching the thinking sees it live; only content is held.)
+    (Local patch, as Maya: the held answer is also checked while it is written (EarlyCheck): a break no later text can
+    mend stops the model at once instead of after max_tokens; and a failed check carries the answer's usage.)
+    A streamed request takes structured_stream instead, unless it needs this rewrite (logprobs, repair_latex_escapes)."""
     buffered = []
     passed = set()                      # ids of the buffered chunks already sent (role / reasoning only)
     reasoning_sent = False
     heartbeat = time.monotonic()
+    early, shadow = EarlyCheck.of(validator), JsonStream()
+    said = []                           # (local patch) the answer's text so far: an early error's `raw`
     try:
         for chunk in chunks:
             if buffered is None:
@@ -7579,6 +7615,13 @@ def structured_chunks(chunks, validator):
                     heartbeat = time.monotonic()
                     yield chunk
                     continue
+                text = _content_of(chunk)
+                if text:
+                    said.append(text)
+                seen = shadow.push(text) if text and early is not None else ""
+                problem = early.push(seen) if seen else None
+                if problem:
+                    raise _structured_failed(problem, chunks, cancel, raw="".join(said))
             if chunk is None or progress or time.monotonic() - heartbeat >= 1:
                 heartbeat = time.monotonic()
                 yield chunk if progress else None
@@ -7586,7 +7629,11 @@ def structured_chunks(chunks, validator):
             return
         result = openai_collect(buffered)
         choice = result["choices"][0]
-        content = validated_json(choice["message"]["content"], validator, choice["finish_reason"])
+        try:
+            content = validated_json(choice["message"]["content"], validator, choice["finish_reason"])
+        except StructuredOutputError as e:
+            raise _structured_failed(str(e), chunks, cancel, result.get("usage") or {},
+                                     choice["message"].get("content") or "") from None
         # logprobs: the entries spell what the model wrote, which this function replaces with the
         # canonical JSON.  `_structured_logprobs` gives back the form the tokens spell, or None.
         content, logprobs = _structured_logprobs(choice, content)
@@ -7607,6 +7654,64 @@ def structured_chunks(chunks, validator):
             # chunk must not carry a second copy
             end = {**end, "choices": [{k: v for k, v in end["choices"][0].items() if k != "logprobs"}]}
         yield end
+    finally:
+        chunks.close()
+
+
+def json_stream_on(req, validator):
+    """(local patch) A streamed JSON answer goes out as it is written (structured_stream), as Maya and llama.cpp send
+    it, unless STRATA_JSON_STREAM=0 or the request needs the held answer's rewrite: logprobs (aligned to the canonical
+    JSON) or repair_latex_escapes (the repaired text)."""
+    return (bool(req.get("stream")) and os.environ.get("STRATA_JSON_STREAM", "1") != "0"
+            and top_logprobs(req) is None and not getattr(validator, "repair_escapes", False))
+
+
+def structured_stream(chunks, validator, cancel=None):
+    """(local patch, as Maya) A JSON answer streamed as it is written instead of held to its end: held, a long answer
+    sent no content for minutes, and a client could not see it loop.  JsonStream leaves out a code fence or a lead-in
+    before the object and whatever follows it.  The text is checked while it is written (EarlyCheck: a break no later
+    text can mend stops the model at once) and at its end, by the same validated_json over all the model wrote that a
+    held answer gets.  A failure ends the stream with the error object (and the answer's usage) instead of a normal
+    finish; the client drops what it got.  A turn that calls a tool is not the answer: unchecked from its first call."""
+    early, js = EarlyCheck.of(validator), JsonStream()
+    raw = []                            # all the answer text the model wrote (the end's check reads it, as held)
+    checking = True
+    try:
+        for chunk in chunks:
+            if chunk is None or not checking or "prompt_progress" in chunk:
+                yield chunk
+                continue
+            ch = chunk.get("choices") or [{}]
+            if ch[0].get("delta", {}).get("tool_calls"):
+                checking = False
+                yield chunk
+                continue
+            text = _content_of(chunk)
+            if text:
+                raw.append(text)
+                out = js.push(text)
+                problem = early.push(out) if out and early is not None else None
+                if problem:
+                    raise _structured_failed(problem, chunks, cancel, raw="".join(raw))
+                if out == text:
+                    yield chunk
+                elif out:
+                    yield {**chunk, "choices": [{**ch[0], "delta": {**ch[0]["delta"], "content": out}}]}
+                elif ch[0].get("logprobs") or chunk.get("usage") or ch[0].get("finish_reason"):
+                    yield {**chunk, "choices": [{**ch[0], "delta": {k: v for k, v in ch[0]["delta"].items()
+                                                                     if k != "content"}}]}
+                continue
+            finish = ch[0].get("finish_reason")
+            if finish is not None:
+                rest = js.flush()
+                try:
+                    validated_json("".join(raw), validator, finish)
+                except StructuredOutputError as e:
+                    raise _structured_failed(str(e), chunks, cancel, chunk.get("usage") or {}, "".join(raw)) from None
+                if rest:                    # (a short answer that never opened an object, and passed anyway)
+                    head = {k: chunk[k] for k in ("id", "object", "created", "model") if k in chunk}
+                    yield {**head, "choices": [{"index": 0, "delta": {"content": rest}, "finish_reason": None}]}
+            yield chunk
     finally:
         chunks.close()
 
@@ -8584,9 +8689,8 @@ def make_handler(svc: Service):
                 body = responses_error_body(str(e), "server_error", code="queue_wait_timeout") \
                     if path == "/v1/responses" else {"error": error}
                 self._json(429, body, retry_after=1)
-            except StructuredOutputError as e:
-                self._json(502, {"error": {"type": "structured_output_failed", "code": "structured_output_failed",
-                                          "message": str(e)}})
+            except StructuredOutputError as e:               # (local patch: with the answer's usage when known)
+                self._json(502, structured_error_body(e))
             except (GpuBusy, EngineStarting) as e:
                 ra = getattr(e, "retry_after", None)       # #1997 / #1994: a refusal that is worth retrying
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}},
@@ -8987,8 +9091,9 @@ def make_handler(svc: Service):
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
-            if validator is not None:
-                chunks = structured_chunks(chunks, validator)
+            if validator is not None:          # (local patch: streamed as written, as Maya; held when it must be)
+                chunks = (structured_stream if json_stream_on(req, validator) else structured_chunks)(
+                    chunks, validator, cancel)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
@@ -9022,8 +9127,9 @@ def make_handler(svc: Service):
                 self._chat_failed(died_note(e))
             except QueueWaitExpired as e:
                 self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
-            except StructuredOutputError as e:
-                self._chat_failed(str(e), "structured_output_failed", "structured_output_failed")
+            except StructuredOutputError as e:               # (local patch: the structured-output standard's v1)
+                self._chat_failed(str(e), "structured_output_failed", "structured_output_failed",
+                                  body=structured_error_body(e))
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 self._chat_failed(str(e))   # headers are sent, so no 400 now
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
@@ -9039,14 +9145,17 @@ def make_handler(svc: Service):
             print("[strata] error in a started stream:\n" + traceback.format_exc(), flush=True)
             return "the server failed while answering; the server's log has the details"
 
-        def _chat_failed(self, message, kind="server_error", code=None):
+        def _chat_failed(self, message, kind="server_error", code=None, usage=None, body=None):
             """A chat stream that cannot finish: the error object, then [DONE] (#5633).  No chunk with a made-up
             finish_reason: "error" is outside OpenAI's list and strict clients reject the chunk; the OpenAI SDKs raise
-            on the error object itself, and the web app reads it."""
+            on the error object itself, and the web app reads it.  `usage` (local patch): what the answer spent,
+            beside the error (a failed JSON check's)."""
             error = {"type": kind, **({"code": code} if code else {}), "message": message}
             self._note(error=error)
             try:
-                self.wfile.write(b"data: " + json.dumps({"error": error}).encode() + b"\n\ndata: [DONE]\n\n")
+                out = body if body is not None else {"error": error, **({"usage": usage} if usage else {})}
+                self.wfile.write(b"data: " + json.dumps(out, ensure_ascii=False).encode()
+                                 + b"\n\ndata: [DONE]\n\n")
                 self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
