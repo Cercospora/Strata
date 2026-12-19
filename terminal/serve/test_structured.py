@@ -391,3 +391,38 @@ class Structured(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReasoningWithLogprobsTest(unittest.TestCase):
+    """A held (logprobs) answer streams its reasoning live; a budget's wrap-up chunk, which has no entries, must not
+    hide the reasoning written before it."""
+
+    def chunk(self, delta, lp=None, finish=None, usage=None):
+        ch = {"index": 0, "delta": delta, "finish_reason": finish}
+        if lp is not None:
+            ch["logprobs"] = lp
+        c = {"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "m", "choices": [ch]}
+        if usage is not None:
+            c["usage"] = usage
+        return c
+
+    def test_reasoning_streams_before_and_after_the_wrap_up(self):
+        from serve.server import structured_chunks
+        _, validator = structured.prepare_format(
+            {"type": "json_schema", "json_schema": {"name": "a", "schema": {"type": "object"}}},
+            [{"role": "user", "content": "q"}])
+        ent = lambda t: {"token": t, "logprob": -0.1, "bytes": list(t.encode()), "top_logprobs": []}
+        src = [self.chunk({"role": "assistant"}),
+               self.chunk({"reasoning_content": "Step one. "}, {"reasoning_content": [ent("Step one. ")]}),
+               self.chunk({"reasoning_content": "Step two."}, {"reasoning_content": [ent("Step two.")]}),
+               self.chunk({"reasoning_content": "\n\nTime to answer.\n"}),     # the wrap-up: inserted, no entries
+               self.chunk({"content": '{"a": 1}'}, {"content": [ent('{"a": 1}')]}),
+               self.chunk({}, finish="stop", usage={"completion_tokens": 4})]
+        out = [c for c in structured_chunks((c for c in src), validator) if c is not None]
+        reasoning = "".join(c["choices"][0]["delta"].get("reasoning_content") or "" for c in out)
+        self.assertEqual(reasoning, "Step one. Step two.\n\nTime to answer.\n")
+        lps = [c["choices"][0]["logprobs"] for c in out if c["choices"][0].get("logprobs")]
+        self.assertEqual(len(lps), 1)       # once, with the answer
+        self.assertEqual([e["token"] for e in lps[0]["content"]], ['{"a": 1}'])
+        self.assertEqual([e["token"] for e in lps[0]["reasoning_content"]], ["Step one. ", "Step two."])
+        self.assertEqual("".join(c["choices"][0]["delta"].get("content") or "" for c in out), '{"a": 1}')

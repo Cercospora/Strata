@@ -7610,7 +7610,9 @@ def structured_chunks(chunks, validator, cancel=None):
     reasoning_content stream as they come - a client watching the thinking sees it live; only content is held.)
     (Local patch, as Maya: the held answer is also checked while it is written (EarlyCheck): a break no later text can
     mend stops the model at once instead of after max_tokens; and a failed check carries the answer's usage.)
-    A streamed request takes structured_stream instead, unless it needs this rewrite (logprobs, repair_latex_escapes)."""
+    A streamed request takes structured_stream instead, unless it needs this rewrite (logprobs, repair_latex_escapes).
+    (Local patch: with logprobs, a reasoning chunk streams too, without its entries: they go out once, in the answer's
+    logprobs.reasoning_content.  Held, its text was lost when a budget's wrap-up chunk, which has no entries, went out live.)"""
     buffered = []
     passed = set()                      # ids of the buffered chunks already sent (role / reasoning only)
     reasoning_sent = False
@@ -7633,11 +7635,14 @@ def structured_chunks(chunks, validator, cancel=None):
                 ch0 = (chunk.get("choices") or [{}])[0]
                 delta = ch0.get("delta") or {}
                 if (len(chunk.get("choices") or []) == 1 and delta and set(delta) <= {"role", "reasoning_content"}
-                        and not ch0.get("finish_reason") and not ch0.get("logprobs") and not chunk.get("usage")):
+                        and not ch0.get("finish_reason") and not chunk.get("usage")):
                     passed.add(id(chunk))
                     reasoning_sent = reasoning_sent or bool(delta.get("reasoning_content"))
                     heartbeat = time.monotonic()
-                    yield chunk
+                    if "logprobs" in ch0:
+                        yield {**chunk, "choices": [{k: v for k, v in ch0.items() if k != "logprobs"}]}
+                    else:
+                        yield chunk
                     continue
                 text = _content_of(chunk)
                 if text:
